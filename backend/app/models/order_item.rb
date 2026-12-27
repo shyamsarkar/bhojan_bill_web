@@ -13,25 +13,49 @@ class OrderItem < ApplicationRecord
 
   validates :quantity, presence: true, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
   validates :price, presence: true, numericality: { greater_than_or_equal_to: 0 }
+  validates :gst_rate, presence: true, numericality: { greater_than_or_equal_to: 0, less_than_or_equal_to: 100 }
+  validate :positive_quantity_on_create, on: :create
+  validate :order_must_not_be_finalized, on: :create
 
+  before_update :ensure_order_not_finalized
   before_update :ensure_immutable_fields, unless: :bypass_kot_immutability
+  before_destroy :ensure_order_not_finalized
   before_destroy :ensure_destroyable, unless: :bypass_kot_immutability
 
   private
 
+  def positive_quantity_on_create
+    return unless quantity.is_a?(Integer) && quantity <= 0
+
+    errors.add(:quantity, 'must be greater than 0')
+  end
+
+  def order_must_not_be_finalized
+    return unless order&.finalized_in_database?
+
+    errors.add(:base, 'Cannot modify items on a finalized order')
+  end
+
+  def ensure_order_not_finalized
+    return unless order&.finalized_in_database?
+
+    errors.add(:base, 'Cannot modify items on a finalized order')
+    throw(:abort)
+  end
+
   def ensure_immutable_fields
-    if kot_id_was.present?
-      if product_id_changed? || quantity_changed? || price_changed?
-        errors.add(:base, 'Sent items are immutable and cannot be updated')
-        throw(:abort)
-      end
-    end
+    return unless kot_id_was.present?
+
+    return unless product_id_changed? || name_changed? || quantity_changed? || price_changed? || gst_rate_changed?
+
+    errors.add(:base, 'Sent items are immutable and cannot be updated')
+    throw(:abort)
   end
 
   def ensure_destroyable
-    if kot_id.present?
-      errors.add(:base, 'Sent items cannot be deleted')
-      throw(:abort)
-    end
+    return unless kot_id.present?
+
+    errors.add(:base, 'Sent items cannot be deleted')
+    throw(:abort)
   end
 end

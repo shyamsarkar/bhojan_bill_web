@@ -3,12 +3,12 @@
 class Api::V1::RestaurantInfosController < ApplicationController
   def show
     authorize! :read, RestaurantInfo
-    info = current_tenant.restaurant_info || current_tenant.create_restaurant_info!(name: current_tenant.name)
+    info = find_or_create_restaurant_info!
     render json: info
   end
 
   def update
-    info = current_tenant.restaurant_info || current_tenant.create_restaurant_info!(name: current_tenant.name)
+    info = find_or_create_restaurant_info!
     authorize! :update, info
 
     if info.update(info_params)
@@ -20,15 +20,22 @@ class Api::V1::RestaurantInfosController < ApplicationController
 
   private
 
+  def find_or_create_restaurant_info!
+    current_tenant.restaurant_info || current_tenant.create_restaurant_info!(name: current_tenant.name)
+  rescue ActiveRecord::RecordNotUnique
+    current_tenant.reload.restaurant_info
+  end
+
   def current_tenant
     Current.tenant
   end
 
   def info_params
+    permitted = %i[name logo gstin address phone email receipt_footer gst_applicable]
     if params[:restaurant_info].present?
-      params.require(:restaurant_info).permit(:name, :logo, :gstin, :address, :phone, :email, :receipt_footer)
+      params.require(:restaurant_info).permit(permitted)
     else
-      params.permit(:name, :logo, :gstin, :address, :phone, :email, :receipt_footer)
+      params.permit(permitted)
     end
   end
 end

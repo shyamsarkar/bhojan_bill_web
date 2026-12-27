@@ -3,18 +3,42 @@
 class OrderService
   class ServiceError < StandardError; end
 
-  def self.transition_to_active!(order)
-    raise ServiceError, "Order is already completed" if order.completed?
-    raise ServiceError, "Order is cancelled" if order.cancelled?
+  MAX_POSTGRES_INT = 2_147_483_647
 
+  def self.parse_positive_integer!(raw_value, field_name = 'Quantity')
+    parsed = case raw_value
+             when Integer
+               raw_value
+             when String
+               stripped = raw_value.strip
+               raise ServiceError, "#{field_name} must be a positive integer" unless stripped.match?(/\A\d+\z/)
+
+               stripped.to_i
+             else
+               raise ServiceError, "#{field_name} must be a positive integer"
+             end
+
+    raise ServiceError, "#{field_name} must be greater than 0" unless parsed.positive?
+    raise ServiceError, "#{field_name} must not exceed #{MAX_POSTGRES_INT}" if parsed > MAX_POSTGRES_INT
+
+    parsed
+  end
+
+  def self.normalize_notes(notes)
+    notes.to_s.strip.presence
+  end
+
+  def self.transition_to_active!(order)
     ActiveRecord::Base.transaction do
       order.lock!
+      assert_order_mutable!(order)
 
       # Find all order items that have not been sent to the kitchen yet
       unsent_items = order.order_items.where(kot_id: nil)
-      raise ServiceError, "No unsent items to submit to kitchen" if unsent_items.empty?
+      raise ServiceError, 'No unsent items to submit to kitchen' if unsent_items.empty?
 
-      # Create KOT
+      assert_positive_unsent_quantities!(unsent_items)
+
       kot = Kot.create!(
         tenant_id: order.tenant_id,
         order_id: order.id,
@@ -34,72 +58,78 @@ class OrderService
         item.update!(kot_id: kot.id)
       end
 
-      # Transition order status to active if it was a draft
-      if order.draft?
-        order.status = :active
-        order.save!
-      end
-
-      if order.dining_table
-        order.dining_table.update!(status: :occupied, current_order_id: order.id)
-      end
-
+      order.status = :active if order.draft?
+      order.dining_table&.update!(status: :occupied, current_order_id: order.id)
       order.recalculate_totals!
     end
 
     order
   end
 
-  def self.add_item_to_order!(order, product, quantity, price, notes = nil)
+  # Adds a product to an order using server-authoritative catalog price and GST rate.
+  # Merge rule for unsent items: consolidates only when product_id, kot_id (nil),
+  # snapshot price, snapshot gst_rate, and normalized notes all match. Otherwise,
+  # creates a separate OrderItem line so notes and pricing snapshots are never lost.
+  def self.add_item_to_order!(order, product, quantity, notes = nil)
+    parsed_quantity = parse_positive_integer!(quantity, 'Quantity')
+    normalized_notes = normalize_notes(notes)
+
     ActiveRecord::Base.transaction do
       order.lock!
-      raise ServiceError, "Order is completed" if order.completed?
-      raise ServiceError, "Order is cancelled" if order.cancelled?
+      assert_order_mutable!(order)
+      raise ServiceError, 'Product does not belong to this tenant' unless product && product.tenant_id == order.tenant_id
+      raise ServiceError, "#{product.name} is currently unavailable" unless product.is_available?
 
-      # For active/draft orders, we look for an unsent (kot_id is nil) item for this product.
-      # Because sent items are immutable, we cannot simply increase their quantity.
-      order_item = order.order_items.find_by(product_id: product.id, kot_id: nil)
+      order_item = order.order_items.where(
+        product_id: product.id,
+        kot_id: nil,
+        price: product.price,
+        gst_rate: product.gst_rate
+      ).find { |candidate| normalize_notes(candidate.notes) == normalized_notes }
 
       if order_item
+        new_quantity = order_item.quantity + parsed_quantity
+        raise ServiceError, "Quantity must not exceed #{MAX_POSTGRES_INT}" if new_quantity > MAX_POSTGRES_INT
+
         order_item.bypass_kot_immutability = true
-        order_item.update!(quantity: order_item.quantity + quantity)
+        order_item.update!(quantity: new_quantity)
       else
         order_item = order.order_items.create!(
           tenant_id: order.tenant_id,
           product_id: product.id,
           name: product.name,
-          price: price,
-          quantity: quantity,
+          price: product.price,
+          quantity: parsed_quantity,
           gst_rate: product.gst_rate,
-          notes: notes,
+          notes: normalized_notes,
           kot_id: nil
         )
       end
 
+      order.order_items.reload
       order.recalculate_totals!
       order_item
     end
   end
 
   def self.cancel_item!(order_item, quantity_to_cancel, reason, user_name)
+    parsed_qty = parse_positive_integer!(quantity_to_cancel, 'Cancellation quantity')
     order = order_item.order
-    raise ServiceError, "Quantity to cancel exceeds item quantity" if quantity_to_cancel > order_item.quantity
 
     ActiveRecord::Base.transaction do
       order.lock!
-      raise ServiceError, "Order is already completed" if order.completed?
-      raise ServiceError, "Order is already cancelled" if order.cancelled?
+      assert_order_mutable!(order)
+      order_item.lock!
+      raise ServiceError, 'Quantity to cancel exceeds item quantity' if parsed_qty > order_item.quantity
 
-      # 1. Create OrderItemCancellation record
       OrderItemCancellation.create!(
         tenant_id: order.tenant_id,
         order_item_id: order_item.id,
-        quantity: quantity_to_cancel,
+        quantity: parsed_qty,
         reason: reason,
         cancelled_by: user_name
       )
 
-      # 2. If it was sent, generate a negative KOT
       if order_item.kot_id.present?
         kot = Kot.create!(
           tenant_id: order.tenant_id,
@@ -112,16 +142,16 @@ class OrderService
           tenant_id: order.tenant_id,
           kot_id: kot.id,
           product_id: order_item.product_id,
-          quantity: -quantity_to_cancel,
+          quantity: -parsed_qty,
           notes: "CANCELLED (Reason: #{reason})"
         )
       end
 
-      # 3. Update order item quantity
       order_item.bypass_kot_immutability = true
-      new_qty = order_item.quantity - quantity_to_cancel
-      order_item.update!(quantity: new_qty)
+      order_item.update!(quantity: order_item.quantity - parsed_qty)
 
+      order.order_items.reload
+      order.clamp_discount_to_subtotal!
       order.recalculate_totals!
     end
   end
@@ -129,66 +159,68 @@ class OrderService
   def self.cancel_order!(order, reason, user_name)
     ActiveRecord::Base.transaction do
       order.lock!
-      raise ServiceError, "Order is already completed" if order.completed?
-      raise ServiceError, "Order is already cancelled" if order.cancelled?
+      assert_order_mutable!(order)
 
       order.order_items.each do |item|
-        next if item.quantity <= 0
+        next if item.quantity <= 0 || item.kot_id.blank?
 
-        if item.kot_id.present?
-          # Issue negative KOT
-          kot = Kot.create!(
-            tenant_id: order.tenant_id,
-            order_id: order.id,
-            status: :pending,
-            print_count: 0
-          )
+        kot = Kot.create!(
+          tenant_id: order.tenant_id,
+          order_id: order.id,
+          status: :pending,
+          print_count: 0
+        )
 
-          KotItem.create!(
-            tenant_id: order.tenant_id,
-            kot_id: kot.id,
-            product_id: item.product_id,
-            quantity: -item.quantity,
-            notes: "ORDER CANCELLED (Reason: #{reason})"
-          )
-        end
+        KotItem.create!(
+          tenant_id: order.tenant_id,
+          kot_id: kot.id,
+          product_id: item.product_id,
+          quantity: -item.quantity,
+          notes: "ORDER CANCELLED (Reason: #{reason})"
+        )
       end
 
-      order.update!(
-        status: :cancelled,
-        cancelled_by: user_name,
-        cancelled_at: Time.current,
-        cancel_reason: reason
-      )
-
-      if order.dining_table
-        order.dining_table.update!(status: :free, current_order_id: nil)
-      end
-
+      order.status = :cancelled
+      order.cancelled_by = user_name
+      order.cancelled_at = Time.current
+      order.cancel_reason = reason
+      order.clamp_discount_to_subtotal!
       order.recalculate_totals!
+
+      order.dining_table&.update!(status: :free, current_order_id: nil)
     end
   end
 
   def self.transfer_table!(source_table, target_table)
-    raise ServiceError, "Source table has no active order" if source_table.current_order_id.blank?
-    raise ServiceError, "Target table is not free" unless target_table.free?
+    raise ServiceError, 'Source table has no active order' if source_table.current_order_id.blank?
+    raise ServiceError, 'Target table is not free' unless target_table.free?
 
     ActiveRecord::Base.transaction do
       source_table.lock!
       target_table.lock!
 
       order = source_table.current_order
-      order.update!(dining_table_id: target_table.id)
+      order.lock!
+      assert_order_mutable!(order)
 
+      order.update!(dining_table_id: target_table.id)
       target_table.update!(status: :occupied, current_order_id: order.id)
       source_table.update!(status: :free, current_order_id: nil)
     end
   end
 
+  # Merges source_table's active/draft order into target_table's order:
+  # - Rejects finalized orders or mismatched gst_applicable snapshots.
+  # - Sums fixed monetary discounts and service charges, clamping combined discount
+  #   to the combined eligible subtotal.
+  # - Preserves item snapshots, notes, and KOT associations atomically.
   def self.merge_tables!(source_table, target_table)
-    raise ServiceError, "Source table has no active order" if source_table.current_order_id.blank?
-    raise ServiceError, "Target table is free (cannot merge into a free table, use transfer instead)" if target_table.current_order_id.blank?
-    raise ServiceError, "Target table must not be merged" if target_table.merged_into_id.present?
+    raise ServiceError, 'Source table has no active order' if source_table.current_order_id.blank?
+    if target_table.current_order_id.blank?
+      raise ServiceError, 'Target table is free (cannot merge into a free table, use transfer instead)'
+    end
+    raise ServiceError, 'Target table must not be merged' if target_table.merged_into_id.present?
+    raise ServiceError, 'Cannot merge a table into itself' if source_table.id == target_table.id
 
     ActiveRecord::Base.transaction do
       source_table.lock!
@@ -196,50 +228,65 @@ class OrderService
 
       source_order = source_table.current_order
       target_order = target_table.current_order
+      source_order.lock!
+      target_order.lock!
 
-      # Move all order items to target order
-      source_order.order_items.each do |item|
-        item.bypass_kot_immutability = true
-        # If there's an unsent item of the same product in target order, merge their quantities
-        if item.kot_id.nil?
-          target_item = target_order.order_items.find_by(product_id: item.product_id, kot_id: nil)
-          if target_item
-            target_item.bypass_kot_immutability = true
-            target_item.update!(quantity: target_item.quantity + item.quantity)
-            item.destroy!
-            next
-          end
-        end
-        item.update!(order_id: target_order.id)
+      assert_order_mutable!(source_order)
+      assert_order_mutable!(target_order)
+
+      if source_order.gst_applicable != target_order.gst_applicable
+        raise ServiceError, 'Cannot merge orders with different GST applicability settings'
       end
 
-      # Move KOT tickets to target order
-      source_order.kots.update_all(order_id: target_order.id)
+      combined_discount = Order.quantize_money(
+        BigDecimal((target_order.discount || 0).to_s) + BigDecimal((source_order.discount || 0).to_s)
+      )
+      combined_service = Order.quantize_money(
+        BigDecimal((target_order.service_charge || 0).to_s) + BigDecimal((source_order.service_charge || 0).to_s)
+      )
+      if combined_service > Order::MAX_MONETARY_AMOUNT
+        raise ServiceError,
+              "Service charge exceeds maximum supported amount (#{Order::MAX_MONETARY_AMOUNT.to_s('F')})"
+      end
 
-      # Cancel the source order
-      source_order.reload.update!(status: :cancelled, cancel_reason: "Merged into Table #{target_table.name}")
+      merge_order_items!(source_order, target_order)
+      source_order.kots.each { |kot| kot.update!(order_id: target_order.id) }
 
-      # Release source table and set status to free
+      source_order.update!(
+        status: :cancelled,
+        cancel_reason: "Merged into Table #{target_table.name}",
+        subtotal: BigDecimal('0.00'),
+        discount: BigDecimal('0.00'),
+        service_charge: BigDecimal('0.00'),
+        tax: BigDecimal('0.00'),
+        round_off: BigDecimal('0.00'),
+        total: BigDecimal('0.00')
+      )
+
       source_table.update!(
         merged_into_id: target_table.id,
         status: :free,
         current_order_id: nil
       )
 
-      # Recalculate target order totals
+      target_order.order_items.reload
+      target_order.discount = combined_discount
+      target_order.service_charge = combined_service
+      target_order.clamp_discount_to_subtotal!
       target_order.recalculate_totals!
     end
   end
 
-  def self.complete_payment!(order, payment_mode, discount_pct = 0.0, service_charge_pct = 0.0, notes = nil)
+  def self.complete_payment!(order, payment_mode, discount: nil, service_charge: nil, notes: nil)
+    mode = validate_payment_mode!(payment_mode)
+
     ActiveRecord::Base.transaction do
       order.lock!
-      raise ServiceError, "Order is already completed" if order.completed?
-      raise ServiceError, "Order is cancelled" if order.cancelled?
+      assert_order_mutable!(order)
 
-      # 1. Create a KOT for any remaining unsent items before completing
       unsent_items = order.order_items.where(kot_id: nil)
       if unsent_items.any?
+        assert_positive_unsent_quantities!(unsent_items)
         kot = Kot.create!(
           tenant_id: order.tenant_id,
           order_id: order.id,
@@ -260,26 +307,76 @@ class OrderService
         end
       end
 
-      # 2. Update status and payment details
+      order.discount = Order.parse_monetary_amount!(discount, 'Discount') unless discount.nil?
+      order.service_charge = Order.parse_monetary_amount!(service_charge, 'Service charge') unless service_charge.nil?
+      order.notes = notes unless notes.nil?
       order.status = :completed
-      order.payment_mode = payment_mode
-      order.discount = discount_pct
-      order.service_charge = service_charge_pct
-      order.notes = notes
+      order.payment_mode = mode
+      order.paid_at = Time.current
+      order.order_items.reload
       order.recalculate_totals!
 
-      # 3. Release dining table
-      if order.dining_table
-        order.dining_table.update!(status: :free, current_order_id: nil)
-      end
+      order.dining_table&.update!(status: :free, current_order_id: nil)
 
-      # 4. Loyalty points: 1 point per 100 spent
       if order.customer
-        points = (order.total / 100.0).floor
-        order.customer.increment!(:loyalty_points, points) if points > 0
+        points = (order.total / BigDecimal('100')).floor
+        order.customer.increment!(:loyalty_points, points) if points.positive?
       end
     end
 
     order
   end
+
+  def self.assert_order_mutable!(order)
+    raise ServiceError, 'Order is already completed' if order.completed?
+    raise ServiceError, 'Order is cancelled' if order.cancelled?
+  end
+  private_class_method :assert_order_mutable!
+
+  def self.validate_payment_mode!(payment_mode)
+    normalized = payment_mode.to_s.strip.downcase
+    unless Order::ALLOWED_PAYMENT_MODES.include?(normalized)
+      raise ServiceError,
+            "Invalid payment mode. Allowed values: #{Order::ALLOWED_PAYMENT_MODES.join(', ')}"
+    end
+
+    normalized.to_sym
+  end
+  private_class_method :validate_payment_mode!
+
+  def self.merge_order_items!(source_order, target_order)
+    source_order.order_items.each do |item|
+      item.bypass_kot_immutability = true
+      if item.kot_id.nil?
+        item_notes = normalize_notes(item.notes)
+        target_item = target_order.order_items.where(
+          product_id: item.product_id,
+          kot_id: nil,
+          price: item.price,
+          gst_rate: item.gst_rate
+        ).find { |candidate| normalize_notes(candidate.notes) == item_notes }
+
+        if target_item
+          new_quantity = target_item.quantity + item.quantity
+          raise ServiceError, "Quantity must not exceed #{MAX_POSTGRES_INT}" if new_quantity > MAX_POSTGRES_INT
+
+          target_item.bypass_kot_immutability = true
+          target_item.update!(quantity: new_quantity)
+          item.destroy!
+          next
+        end
+      end
+
+      item.update!(order_id: target_order.id)
+    end
+  end
+  private_class_method :merge_order_items!
+
+  def self.assert_positive_unsent_quantities!(unsent_items)
+    invalid_item = unsent_items.find { |item| item.quantity <= 0 }
+    return unless invalid_item
+
+    raise ServiceError, "Cannot send item '#{invalid_item.name}' with zero or negative quantity to kitchen"
+  end
+  private_class_method :assert_positive_unsent_quantities!
 end

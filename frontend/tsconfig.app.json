@@ -20,11 +20,11 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
 
-    /* ✅ Path Aliases */
-    "baseUrl": ".",
+    /* Path Aliases (relative to this config; baseUrl removed for TS 6/7 compatibility) */
     "paths": {
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts"]
 }

@@ -61,9 +61,11 @@ export interface Category {
 export interface Product {
   id: number;
   name: string;
-  price: number;
-  gst_rate: number;
-  image_path?: string;
+  unit: string;
+  price: string | number;
+  gst_rate: string | number;
+  image_path?: string | null;
+  description?: string | null;
   is_available: boolean;
   category_id: number;
   is_veg: boolean;
@@ -81,11 +83,11 @@ export interface OrderItem {
   id: number;
   order_id: number;
   product_id: number;
-  name: string;
+  name: string | null;
   quantity: number;
-  price: number;
-  gst_rate: number;
-  notes?: string;
+  price: string | number;
+  gst_rate: string | number;
+  notes?: string | null;
   kot_id?: number | null;
   product?: Product;
 }
@@ -94,21 +96,25 @@ export interface Order {
   id: number;
   dining_table_id: number | null;
   customer_id: number | null;
-  subtotal: number;
-  tax: number;
-  discount: number;
-  service_charge: number;
-  round_off: number;
-  total: number;
-  status: "draft" | "pending" | "active" | "billed" | "completed" | "cancelled";
+  subtotal: string;
+  tax: string;
+  discount: string;
+  service_charge: string;
+  round_off: string;
+  total: string;
+  gst_applicable: boolean;
+  order_date: string | null;
+  paid_at: string | null;
+  status: "draft" | "active" | "completed" | "cancelled";
   payment_mode: "cash" | "upi" | "card" | "mixed" | "nc" | "none";
   order_type?: "dine_in" | "parcel";
-  notes?: string;
+  notes?: string | null;
   hold_name?: string | null;
   cancelled_by?: string | null;
   cancelled_at?: string | null;
   cancel_reason?: string | null;
-  order_items: OrderItem[];
+  item_count?: number;
+  order_items?: OrderItem[];
   dining_table?: DiningTable | null;
   customer?: Customer | null;
 }
@@ -134,22 +140,47 @@ export interface Kot {
 export interface RestaurantInfo {
   id: number;
   name: string;
-  logo?: string;
-  gstin?: string;
-  address?: string;
-  phone?: string;
-  email?: string;
-  receipt_footer?: string;
+  logo?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  receipt_footer?: string | null;
+  gst_applicable: boolean;
 }
+
 export interface ReportData {
-  metrics: {
-    total_revenue: number;
-    total_orders: number;
-    total_tax: number;
-    total_discount: number;
+  date_range?: {
+    start_date: string;
+    end_date: string;
+    basis: string;
   };
-  payment_modes: { mode: string; revenue: number }[];
-  categories: { category: string; revenue: number }[];
+  metrics?: {
+    total_revenue?: string | null;
+    total_orders?: number | null;
+    total_tax?: string | null;
+    total_discount?: string | null;
+    total_service_charge?: string | null;
+  };
+  payment_modes?: { mode: string; revenue: string }[];
+  categories?: { category: string; gross_sales: string }[];
+  category_sales_basis?: string;
+}
+
+export interface UpdateOrderPayload {
+  dining_table_id?: number | null;
+  customer_id?: number | null;
+  notes?: string;
+  discount?: string;
+  service_charge?: string;
+  order_type?: "dine_in" | "parcel";
+}
+
+export interface PayOrderPayload {
+  payment_mode: "cash" | "upi" | "card" | "mixed" | "nc";
+  discount?: string;
+  service_charge?: string;
+  notes?: string;
 }
 
 export const apiClient = async <TResponse>({
@@ -339,11 +370,13 @@ export const getProducts = async () => {
 
 export const createProduct = async (data: {
   name: string;
+  unit: string;
   price: number;
   gst_rate: number;
   image_path?: string;
   category_id: number;
   is_available: boolean;
+  is_veg?: boolean;
 }) => {
   return apiClient<Product>({
     method: "post",
@@ -355,12 +388,14 @@ export const createProduct = async (data: {
 export const updateProduct = async (
   id: number | string,
   data: {
-    name: string;
-    price: number;
-    gst_rate: number;
+    name?: string;
+    unit?: string;
+    price?: number;
+    gst_rate?: number;
     image_path?: string;
-    category_id: number;
-    is_available: boolean;
+    category_id?: number;
+    is_available?: boolean;
+    is_veg?: boolean;
   }
 ) => {
   return apiClient<Product>({
@@ -389,7 +424,6 @@ export const getOrderItemsByDiningTable = async (diningTableId: number | string)
 export const addOrderItem = async (
   diningTableId: number | string | null,
   productId: number | string | null,
-  price: number,
   quantity = 1,
   notes = "",
   orderId?: number | string | null
@@ -402,7 +436,6 @@ export const addOrderItem = async (
       order_id: orderId,
       order_item: {
         product_id: productId,
-        price,
         quantity,
         notes,
       },
@@ -411,14 +444,14 @@ export const addOrderItem = async (
 };
 
 export const deleteOrderItem = async (orderItemId: number | string) => {
-  return apiClient<{ id: number; order_id: number; total_price: number }>({
+  return apiClient<{ id: number; order_id: number; total_price: string }>({
     method: "delete",
     url: `/api/v1/order_items/${orderItemId}`,
   });
 };
 
 export const updateOrderItem = async (orderItemId: number | string, data: { quantity: number }) => {
-  return apiClient<OrderItem & { total_price: number }>({
+  return apiClient<OrderItem & { total_price: string }>({
     method: "patch",
     url: `/api/v1/order_items/${orderItemId}`,
     data,
@@ -426,7 +459,7 @@ export const updateOrderItem = async (orderItemId: number | string, data: { quan
 };
 
 export const cancelOrderItem = async (orderItemId: number, quantity: number, reason: string) => {
-  return apiClient<{ success: boolean; total_price: number }>({
+  return apiClient<{ success: boolean; order_item: OrderItem; total_price: string }>({
     method: "post",
     url: `/api/v1/order_items/${orderItemId}/cancel`,
     data: { quantity, reason },
@@ -450,7 +483,7 @@ export const getOrders = async (params?: { status?: string; order_type?: string 
   });
 };
 
-export const updateOrder = async (id: number | string, data: Partial<Order>) => {
+export const updateOrder = async (id: number | string, data: UpdateOrderPayload) => {
   return apiClient<Order>({
     method: "patch",
     url: `/api/v1/orders/${id}`,
@@ -473,10 +506,7 @@ export const sendKot = async (id: number) => {
 };
 
 
-export const payOrder = async (
-  id: number,
-  data: { payment_mode: string; discount: number; service_charge: number; notes?: string }
-) => {
+export const payOrder = async (id: number, data: PayOrderPayload) => {
   return apiClient<Order>({
     method: "post",
     url: `/api/v1/orders/${id}/pay`,

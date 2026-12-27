@@ -34,7 +34,7 @@ import {
   Switch,
   FormControlLabel,
 } from "@mui/material";
-import { Add, Delete, Edit, MenuBook, Fastfood } from "@mui/icons-material";
+import { Delete, Edit, MenuBook, Fastfood } from "@mui/icons-material";
 
 export const MenuEditor = () => {
   const [activeTab, setActiveTab] = useState(0);
@@ -48,6 +48,7 @@ export const MenuEditor = () => {
 
   // Product form state
   const [productName, setProductName] = useState("");
+  const [productUnit, setProductUnit] = useState("");
   const [productPrice, setProductPrice] = useState(0.0);
   const [productGst, setProductGst] = useState(5.0);
   const [productCatId, setProductCatId] = useState<number | "">("");
@@ -95,13 +96,26 @@ export const MenuEditor = () => {
     }
   };
 
+  const extractApiError = (error: unknown, fallback: string) => {
+    const err = error as { response?: { data?: { error?: string; errors?: string[] } } };
+    if (err?.response?.data?.errors?.length) return err.response.data.errors.join(", ");
+    if (err?.response?.data?.error) return err.response.data.error;
+    return fallback;
+  };
+
   const handleProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!productName.trim() || !productCatId) return;
+    const trimmedName = productName.trim();
+    const trimmedUnit = productUnit.trim();
+    if (!trimmedName || !productCatId || !trimmedUnit) {
+      showToast("Product name, category, and unit are required.", "warning");
+      return;
+    }
 
     try {
       const payload = {
-        name: productName,
+        name: trimmedName,
+        unit: trimmedUnit,
         price: Number(productPrice),
         gst_rate: Number(productGst),
         category_id: Number(productCatId),
@@ -120,7 +134,7 @@ export const MenuEditor = () => {
       fetchMenuData();
     } catch (error) {
       console.error(error);
-      showToast("Product operation failed.", "error");
+      showToast(extractApiError(error, "Product operation failed."), "error");
     }
   };
 
@@ -150,6 +164,7 @@ export const MenuEditor = () => {
 
   const resetProductForm = () => {
     setProductName("");
+    setProductUnit("");
     setProductPrice(0);
     setProductGst(5.0);
     setProductCatId("");
@@ -176,7 +191,7 @@ export const MenuEditor = () => {
       {activeTab === 0 && (
         <Grid container spacing={3}>
           {/* Categories CRUD Form */}
-          <Grid item xs={12} md={4}>
+          <Grid size={{ xs: 12, md: 4 }}>
             <Card variant="outlined" className="shadow-sm">
               <CardContent className="p-5">
                 <Typography variant="h6" className="font-bold text-slate-800 mb-4">
@@ -225,7 +240,7 @@ export const MenuEditor = () => {
           </Grid>
 
           {/* Categories List */}
-          <Grid item xs={12} md={8}>
+          <Grid size={{ xs: 12, md: 8 }}>
             <TableContainer component={Paper} variant="outlined" className="shadow-sm">
               <Table>
                 <TableHead className="bg-slate-50">
@@ -281,7 +296,7 @@ export const MenuEditor = () => {
       {activeTab === 1 && (
         <Grid container spacing={3}>
           {/* Products CRUD Form */}
-          <Grid item xs={12} md={4}>
+          <Grid size={{ xs: 12, md: 4 }}>
             <Card variant="outlined" className="shadow-sm">
               <CardContent className="p-5">
                 <Typography variant="h6" className="font-bold text-slate-800 mb-4">
@@ -303,7 +318,10 @@ export const MenuEditor = () => {
                     size="small"
                     fullWidth
                     value={productCatId}
-                    onChange={(e) => setProductCatId(e.target.value as number)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProductCatId(val === "" ? "" : Number(val));
+                    }}
                   >
                     {categories.map((c) => (
                       <MenuItem key={c.id} value={c.id}>
@@ -312,29 +330,35 @@ export const MenuEditor = () => {
                     ))}
                   </TextField>
                   <TextField
+                    label="Unit"
+                    variant="outlined"
+                    size="small"
+                    required
+                    fullWidth
+                    placeholder="e.g., plate, pcs, cup, kg"
+                    value={productUnit}
+                    onChange={(e) => setProductUnit(e.target.value)}
+                  />
+                  <TextField
                     label="Price"
                     type="number"
                     variant="outlined"
                     size="small"
                     fullWidth
+                    slotProps={{ htmlInput: { min: 0, step: "0.01" } }}
                     value={productPrice}
                     onChange={(e) => setProductPrice(Number(e.target.value))}
                   />
                   <TextField
-                    select
                     label="GST Rate (%)"
+                    type="number"
                     variant="outlined"
                     size="small"
                     fullWidth
+                    slotProps={{ htmlInput: { min: 0, max: 100, step: "0.01" } }}
                     value={productGst}
                     onChange={(e) => setProductGst(Number(e.target.value))}
-                  >
-                    <MenuItem value={0.0}>0%</MenuItem>
-                    <MenuItem value={5.0}>5%</MenuItem>
-                    <MenuItem value={12.0}>12%</MenuItem>
-                    <MenuItem value={18.0}>18%</MenuItem>
-                    <MenuItem value={28.0}>28%</MenuItem>
-                  </TextField>
+                  />
                   <FormControlLabel
                     control={
                       <Switch
@@ -371,13 +395,14 @@ export const MenuEditor = () => {
           </Grid>
 
           {/* Products List */}
-          <Grid item xs={12} md={8}>
+          <Grid size={{ xs: 12, md: 8 }}>
             <TableContainer component={Paper} variant="outlined" className="shadow-sm">
               <Table>
                 <TableHead className="bg-slate-50">
                   <TableRow>
                     <TableCell className="font-bold text-slate-700">Name</TableCell>
                     <TableCell className="font-bold text-slate-700">Category</TableCell>
+                    <TableCell className="font-bold text-slate-700">Unit</TableCell>
                     <TableCell className="font-bold text-slate-700" align="right">
                       Price
                     </TableCell>
@@ -395,7 +420,7 @@ export const MenuEditor = () => {
                 <TableBody>
                   {products.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} align="center" className="text-slate-500 py-8">
+                      <TableCell colSpan={7} align="center" className="text-slate-500 py-8">
                         No products found. Register one above.
                       </TableCell>
                     </TableRow>
@@ -408,6 +433,7 @@ export const MenuEditor = () => {
                             {prod.name}
                           </TableCell>
                           <TableCell>{matchedCat ? matchedCat.name : "-"}</TableCell>
+                          <TableCell>{prod.unit}</TableCell>
                           <TableCell align="right">₹{Number(prod.price).toFixed(2)}</TableCell>
                           <TableCell align="right">{prod.gst_rate}%</TableCell>
                           <TableCell align="center">
@@ -419,8 +445,9 @@ export const MenuEditor = () => {
                               onClick={() => {
                                 setEditingProductId(prod.id);
                                 setProductName(prod.name);
-                                setProductPrice(prod.price);
-                                setProductGst(prod.gst_rate);
+                                setProductUnit(prod.unit || "");
+                                setProductPrice(Number(prod.price));
+                                setProductGst(Number(prod.gst_rate));
                                 setProductCatId(prod.category_id);
                                 setProductAvailable(prod.is_available);
                                 setProductIsVeg(prod.is_veg ?? true);

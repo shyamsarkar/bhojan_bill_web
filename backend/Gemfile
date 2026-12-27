@@ -5,6 +5,8 @@ ruby '4.0.1'
 
 # Core
 gem 'bootsnap', '>= 1.18', require: false
+# Pin json 2.x because activesupport 8.0.5.1 passes `quirks_mode: true`, removed in json 3.x.
+gem 'json', '~> 2.10'
 gem 'pg', '>= 1.5'
 gem 'puma', '>= 6.0'
 gem 'rack-cors'

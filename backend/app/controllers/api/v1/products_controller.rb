@@ -49,9 +49,10 @@ class Api::V1::ProductsController < ApplicationController
 
   def product_params
     permitted = if params[:product].present?
-                  params.require(:product).permit(:name, :price, :gst_rate, :image_path, :is_available, :category_id, :is_veg)
+                  params.require(:product).permit(:name, :unit, :price, :gst_rate, :image_path, :is_available,
+                                                  :category_id, :is_veg)
                 else
-                  params.permit(:name, :price, :gst_rate, :image_path, :is_available, :category_id, :is_veg)
+                  params.permit(:name, :unit, :price, :gst_rate, :image_path, :is_available, :category_id, :is_veg)
                 end
 
     if permitted[:category_id].present? && !current_tenant.categories.exists?(id: permitted[:category_id])
